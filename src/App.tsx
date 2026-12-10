@@ -1,518 +1,66 @@
-import { useEffect, useRef, useState } from 'react';
-import { Download } from 'lucide-react';
-import { AuditEvent, AgentState, AuditStats, PendingApproval } from './types';
-import StatsRow from './components/StatsRow';
-import ActivityChart from './components/ActivityChart';
-import AuditLog from './components/AuditLog';
-import DemoScenarios from './components/DemoScenarios';
-import PendingApprovals from './components/PendingApprovals';
-import ActiveAgents from './components/ActiveAgents';
-import ActivePolicies from './components/ActivePolicies';
-import LandingPage from './components/LandingPage';
-import IntegratePage from './components/IntegratePage';
-
+import { useCallback, useEffect, useState } from 'react';
+type Execution = { id: string; agent: string; tool: string; state: string; reason: string; created: number; updated: number; expires: number; policy: string; arguments: Record<string, unknown>; result: unknown };
+const pages = ['Activity', 'Agents', 'Policies', 'Approvals', 'Setup', 'Settings'];
+const pretty = (v: unknown) => JSON.stringify(v, null, 2);
 export default function App() {
-  // Simple state-based router with window.history.pushState
-  const [currentPath, setCurrentPath] = useState<string>(() => {
-    if (typeof window !== 'undefined') {
-      return window.location.pathname || '/';
-    }
-    return '/';
-  });
-
-  const navigate = (path: string) => {
-    if (typeof window !== 'undefined') {
-      window.history.pushState({}, '', path);
-      setCurrentPath(path);
-    }
-  };
-
-  useEffect(() => {
-    const handlePopState = () => {
-      setCurrentPath(window.location.pathname || '/');
-    };
-    window.addEventListener('popstate', handlePopState);
-    return () => window.removeEventListener('popstate', handlePopState);
-  }, []);
-
-  // Connects to gateway: use same-origin so requests always reach the backend in any environment (preview or local)
-  const API_BASE = '';
-  const wsProtocol = typeof window !== 'undefined' && window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const wsHost = typeof window !== 'undefined' && window.location.host ? window.location.host : '';
-  const WS_URL = wsHost ? `${wsProtocol}//${wsHost}/ws` : '';
-
-  // State
+  const [token, setToken] = useState('');
+  const [entry, setEntry] = useState('');
+  const [page, setPage] = useState('Activity');
+  const [error, setError] = useState('');
   const [connected, setConnected] = useState(false);
-  const [stats, setStats] = useState<AuditStats>({
-    total: 0,
-    blocked: 0,
-    redacted: 0,
-    allowed: 0,
-    critical: 0,
-  });
-  const [agents, setAgents] = useState<Record<string, AgentState>>({});
-  const [events, setEvents] = useState<AuditEvent[]>([]);
-  const [newestEventIds, setNewestEventIds] = useState<Set<string>>(new Set());
-  const [agentPanelFlashRed, setAgentPanelFlashRed] = useState(false);
-  const [approvals, setApprovals] = useState<PendingApproval[]>([]);
-  const [newestApprovalIds, setNewestApprovalIds] = useState<Set<string>>(new Set());
-
-  // WebSocket reference
-  const wsRef = useRef<WebSocket | null>(null);
-
-  // onMessageRef pattern - assign handler to a ref on every render so the socket always has the freshest closure
-  const onMessageRef = useRef<((event: MessageEvent) => void) | null>(null);
-
-  onMessageRef.current = (e: MessageEvent) => {
+  const [loading, setLoading] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [executions, setExecutions] = useState<Execution[]>([]);
+  const [pending, setPending] = useState<Execution[]>([]);
+  const [agents, setAgents] = useState<any[]>([]);
+  const [policy, setPolicy] = useState<any>(null);
+  const [total, setTotal] = useState(0);
+  const [offset, setOffset] = useState(0);
+  const [selected, setSelected] = useState<Execution | null>(null);
+  const [agentName, setAgentName] = useState('');
+  const [issued, setIssued] = useState('');
+  const [sample, setSample] = useState(pretty({ agent: 'demo-agent', tool: 'read_ticket', arguments: { ticketId: 'T-101' } }));
+  const [testResult, setTestResult] = useState('');
+  const [agentToken, setAgentToken] = useState('');
+  const [demoResult, setDemoResult] = useState('');
+  const api = useCallback(async (path: string, body?: unknown, credential = token, extraHeaders = {}) => {
+    const r = await fetch(path, { method: body === undefined ? 'GET' : 'POST', headers: { Authorization: 'Bearer ' + credential, 'Content-Type': 'application/json', ...extraHeaders }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(15000) });
+    const data = await r.json();
+    if (!r.ok && !data.id) throw Error(data.error || 'Request failed');
+    return data;
+  }, [token]);
+  const refresh = useCallback(async () => {
     try {
-      const data = JSON.parse(e.data);
-
-      if (data.type === 'CONNECTED') {
-        if (data.stats) {
-          setStats(data.stats);
-        }
-        if (data.agents) {
-          setAgents(data.agents);
-        }
-        if (data.approvals) {
-          setApprovals(data.approvals);
-        }
-      } else if (data.type === 'PENDING_APPROVAL') {
-        // Add new pending approval to the top with subtle pulse animation
-        const newApproval: PendingApproval = data.approval;
-        if (newApproval && newApproval.id) {
-          setApprovals((prev) => {
-            const filtered = prev.filter((a) => a.id !== newApproval.id);
-            return [newApproval, ...filtered];
-          });
-          setNewestApprovalIds((prev) => new Set(prev).add(newApproval.id));
-          setTimeout(() => {
-            setNewestApprovalIds((prev) => {
-              const next = new Set(prev);
-              next.delete(newApproval.id);
-              return next;
-            });
-          }, 3000);
-        }
-      } else if (data.type === 'APPROVAL_RESOLVED') {
-        // Remove approval from list
-        const resolvedId = data.approvalId;
-        if (resolvedId) {
-          setApprovals((prev) => prev.filter((a) => a.id !== resolvedId));
-        }
-      } else if (data.type === 'EVENT') {
-        const newEvent: AuditEvent = data.event;
-
-        // Prepend event to list with strict deduplication
-        if (newEvent && newEvent.id) {
-          setEvents((prev) => {
-            const filtered = prev.filter((item) => item.id !== newEvent.id);
-            return [newEvent, ...filtered].slice(0, 100);
-          });
-
-          // Flash cyan for 2 seconds
-          setNewestEventIds((prev) => new Set(prev).add(newEvent.id));
-          setTimeout(() => {
-            setNewestEventIds((prev) => {
-              const updated = new Set(prev);
-              updated.delete(newEvent.id);
-              return updated;
-            });
-          }, 2000);
-
-          // If agent was locked by this event, flash active agents panel red for 1 second
-          if (
-            newEvent.reason === 'CIRCUIT_BREAKER_TRIPPED' ||
-            newEvent.severity === 'CRITICAL'
-          ) {
-            setAgentPanelFlashRed(true);
-            setTimeout(() => setAgentPanelFlashRed(false), 1000);
-          }
-        }
-
-        // Update stats counters
-        setStats((prev) => {
-          const isAllowed = newEvent.decision === 'ALLOW';
-          const isBlocked = newEvent.decision === 'BLOCK';
-          const isRedacted = newEvent.decision === 'REDACT';
-          const isCrit = newEvent.severity === 'CRITICAL';
-
-          return {
-            total: prev.total + 1,
-            allowed: prev.allowed + (isAllowed ? 1 : 0),
-            blocked: prev.blocked + (isBlocked ? 1 : 0),
-            redacted: prev.redacted + (isRedacted ? 1 : 0),
-            critical: prev.critical + (isCrit ? 1 : 0),
-          };
-        });
-
-        // Refetch agents to keep counters synced
-        fetchAgents();
-      } else if (data.type === 'AGENT_LOCKED') {
-        // Flash entire panel red for 1 second when any agent locks
-        setAgentPanelFlashRed(true);
-        setTimeout(() => setAgentPanelFlashRed(false), 1000);
-        fetchAgents();
-      } else if (data.type === 'AGENT_RESET') {
-        fetchAgents();
-      }
-    } catch (err) {
-      console.error('WebSocket message parsing error:', err);
-    }
-  };
-
-  // HTTP Fetch helpers
-  const fetchAuditEvents = async () => {
-    try {
-      const res = await fetch(`${API_BASE}/audit?limit=50`);
-      if (res.ok) {
-        const data: AuditEvent[] = await res.json();
-        setEvents((prev) => {
-          const map = new Map<string, AuditEvent>();
-          for (const item of data) {
-            if (item && item.id) map.set(item.id, item);
-          }
-          for (const item of prev) {
-            if (item && item.id && !map.has(item.id)) {
-              map.set(item.id, item);
-            }
-          }
-          return Array.from(map.values()).slice(0, 100);
-        });
-      }
-    } catch (err) {
-      console.warn('fetchAuditEvents warning:', err);
-    }
-  };
-
-  const fetchStats = async () => {
-    try {
-      const res = await fetch(`${API_BASE}/audit/stats`);
-      if (res.ok) {
-        const data = await res.json();
-        setStats(data);
-      }
-    } catch (err) {
-      console.warn('fetchStats warning:', err);
-    }
-  };
-
-  const fetchAgents = async () => {
-    try {
-      const res = await fetch(`${API_BASE}/agents`);
-      if (res.ok) {
-        const data = await res.json();
-        setAgents(data);
-      }
-    } catch (err) {
-      console.warn('fetchAgents warning:', err);
-    }
-  };
-
-  const fetchApprovals = async () => {
-    try {
-      const res = await fetch(`${API_BASE}/approvals`);
-      if (res.ok) {
-        const data: PendingApproval[] = await res.json();
-        setApprovals(data);
-      }
-    } catch (err) {
-      console.warn('fetchApprovals warning:', err);
-    }
-  };
-
-  const handleApprove = (id: string) => {
-    setApprovals((prev) => prev.filter((a) => a.id !== id));
-  };
-
-  const handleDeny = (id: string) => {
-    setApprovals((prev) => prev.filter((a) => a.id !== id));
-  };
-
-  // Connect to WebSocket in a useEffect with empty dependency array
+      const [e, a, p, q] = await Promise.all([api('/v1/admin/executions?offset=' + offset), api('/v1/admin/agents'), api('/v1/admin/policies'), api('/v1/admin/executions?state=pending&limit=100')]);
+      setExecutions(e.items); setTotal(e.total); setAgents(a); setPolicy(p); setPending(q.items); setConnected(true); setError('');
+    } catch (e) { setConnected(false); setError((e as Error).message); }
+    finally { setLoading(false); }
+  }, [api, offset]);
   useEffect(() => {
-    let reconnectTimeout: any;
-
-    function connectWs() {
-      try {
-        const ws = new WebSocket(WS_URL);
-        wsRef.current = ws;
-
-        ws.onopen = () => {
-          setConnected(true);
-        };
-
-        ws.onmessage = (e) => {
-          onMessageRef.current?.(e);
-        };
-
-        ws.onclose = () => {
-          setConnected(false);
-          reconnectTimeout = setTimeout(connectWs, 2000);
-        };
-
-        ws.onerror = () => {
-          ws.close();
-        };
-      } catch (err) {
-        console.warn('WebSocket initial connection notice:', err);
-        reconnectTimeout = setTimeout(connectWs, 2000);
-      }
-    }
-
-    connectWs();
-
-    // On connect fetch GET /audit?limit=50, GET /audit/stats, GET /agents, GET /approvals to populate UI
-    fetchAuditEvents();
-    fetchStats();
-    fetchAgents();
-    fetchApprovals();
-
-    return () => {
-      clearTimeout(reconnectTimeout);
-      if (wsRef.current) {
-        wsRef.current.close();
-      }
-    };
-  }, []);
-
-  // Export Compliance Report (.txt) using current dashboard state
-  const handleExportReport = () => {
-    const timestamp = new Date().toISOString();
-    const blockRate =
-      stats.total > 0
-        ? `${((stats.blocked / stats.total) * 100).toFixed(1)}%`
-        : '0.0%';
-
-    // AGENT STATUS section: agentId, ACTIVE or LOCKED status, usdSpent, callsThisMinute
-    const agentEntries = Object.entries(agents) as [string, AgentState][];
-    const agentLines =
-      agentEntries.length > 0
-        ? agentEntries
-            .map(([agentId, st]) => {
-              const status = st.locked ? 'LOCKED' : 'ACTIVE';
-              const usdSpent =
-                typeof st.usdSpent === 'number'
-                  ? `$${st.usdSpent.toFixed(4)}`
-                  : '$0.0000';
-              const calls = st.callsThisMinute ?? 0;
-              return `${agentId}: ${status} | usdSpent: ${usdSpent} | callsThisMinute: ${calls}`;
-            })
-            .join('\n')
-        : 'No agents registered.';
-
-    // AUDIT LOG section: last 50 events each on one line with timestamp, decision, toolName, agentId, reason, traceHash
-    const logLines =
-      events.length > 0
-        ? events
-            .slice(0, 50)
-            .map((ev) => {
-              return `${ev.timestamp} | ${ev.decision} | ${ev.toolName} | ${ev.agentId} | ${ev.reason} | ${ev.traceHash}`;
-            })
-            .join('\n')
-        : 'No audit events recorded.';
-
-    const reportContent = [
-      'WORKERZERO COMPLIANCE REPORT',
-      `Generated: ${timestamp}`,
-      '================================================================================',
-      '',
-      'SUMMARY',
-      '--------------------------------------------------------------------------------',
-      `Total Intercepted: ${stats.total}`,
-      `Allowed: ${stats.allowed}`,
-      `Blocked: ${stats.blocked}`,
-      `Redacted: ${stats.redacted}`,
-      `Critical Events: ${stats.critical}`,
-      `Block Rate: ${blockRate}`,
-      '',
-      'AGENT STATUS',
-      '--------------------------------------------------------------------------------',
-      agentLines,
-      '',
-      'AUDIT LOG',
-      '--------------------------------------------------------------------------------',
-      logLines,
-      '',
-      '================================================================================',
-      'Generated by WorkerZero Runtime Gateway v1.0',
-    ].join('\n');
-
-    const blob = new Blob([reportContent], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'workerzero-report.txt';
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-  };
-
-  // Clear audit log from UI
-  const handleClearAuditLog = () => {
-    setEvents([]);
-  };
-
-  // Route 1: Landing Page at root route /
-  if (currentPath === '/') {
-    return <LandingPage onNavigate={navigate} />;
+    if (!token) return;
+    setLoading(true); void refresh();
+    const timer = setInterval(() => void refresh(), 3000);
+    return () => clearInterval(timer);
+  }, [token, refresh]);
+  async function action(fn: () => Promise<unknown>) {
+    setBusy(true); setError('');
+    try { await fn(); await refresh(); } catch (e) { setError((e as Error).message); } finally { setBusy(false); }
   }
-
-  // Route 2: Integrate Page at /integrate
-  if (currentPath === '/integrate') {
-    return (
-      <IntegratePage
-        onNavigate={navigate}
-        apiBase={typeof window !== 'undefined' ? window.location.origin : ''}
-      />
-    );
-  }
-
-  // Route 3: Dashboard at /dashboard (and default)
-  return (
-    <div className="min-h-screen bg-[#0f1117] text-[#f0f2f8] font-sans antialiased flex flex-col selection:bg-[#00d4ff]/20 selection:text-[#00d4ff]">
-      {/* Fixed Header: 56px height, background #1a1d27, border-b #2a2d3e, no shadow */}
-      <header className="h-[56px] sticky top-0 z-40 bg-[#1a1d27] border-b border-[#2a2d3e] px-6 flex items-center justify-between shadow-none">
-        <div className="max-w-7xl w-full mx-auto flex items-center justify-between">
-          {/* Left: logo icon 32px gradient square, "WorkerZero" 15px bold white, divider line, "Runtime Gateway" 12px muted */}
-          <div
-            onClick={() => navigate('/')}
-            className="flex items-center gap-3 cursor-pointer group"
-            title="Return to WorkerZero Home"
-          >
-            <div className="w-8 h-8 rounded-[6px] bg-gradient-to-br from-[#00d4ff] to-[#7c6af7] flex items-center justify-center text-white font-bold font-mono text-sm tracking-wide shadow-sm group-hover:opacity-90 transition-opacity">
-              W
-            </div>
-            <div className="flex items-center gap-2.5">
-              <span className="font-bold text-[15px] text-white tracking-tight font-sans">
-                WorkerZero
-              </span>
-              <div className="h-4 w-[1px] bg-[#2a2d3e]" />
-              <span className="text-[12px] text-[#4a5070] font-sans hidden sm:inline">
-                Runtime Gateway
-              </span>
-            </div>
-          </div>
-
-          {/* Center: navigation links DASHBOARD and INTEGRATE — 13px medium weight, secondary text color. Active link has cyan color and 2px cyan underline */}
-          <nav className="flex items-center gap-6 h-[56px]">
-            <button
-              onClick={() => navigate('/dashboard')}
-              className="h-full flex items-center text-[13px] font-medium font-sans text-[#00d4ff] border-b-2 border-[#00d4ff] cursor-pointer"
-            >
-              DASHBOARD
-            </button>
-            <button
-              onClick={() => navigate('/integrate')}
-              className="h-full flex items-center text-[13px] font-medium font-sans text-[#8b92a8] hover:text-[#f0f2f8] transition-colors cursor-pointer border-b-2 border-transparent"
-            >
-              INTEGRATE
-            </button>
-          </nav>
-
-          {/* Right: critical badge, EXPORT REPORT button, connection status pill badge */}
-          <div className="flex items-center gap-3">
-            {/* Critical pill badge if critical events exist */}
-            {stats.critical > 0 && (
-              <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#ff4d6a]/15 border border-[#ff4d6a]/40 text-[#ff4d6a]">
-                <span className="w-2 h-2 rounded-full bg-[#ff4d6a] animate-pulse" />
-                <span className="text-[10px] font-bold tracking-wider uppercase font-sans">
-                  {stats.critical} CRITICAL
-                </span>
-              </div>
-            )}
-
-            {/* EXPORT REPORT button — small outline button, border #2a2d3e, text secondary, rounded 6px, hover border cyan */}
-            <button
-              id="export-compliance-report-btn"
-              onClick={handleExportReport}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-[6px] border border-[#2a2d3e] hover:border-[#00d4ff] text-[#8b92a8] hover:text-[#00d4ff] text-xs font-medium font-sans transition-colors cursor-pointer bg-transparent"
-              title="Download WorkerZero Compliance Report (workerzero-report.txt)"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span>EXPORT REPORT</span>
-            </button>
-
-            {/* Connection status — pill badge, green #00e5a0 when connected, red #ff4d6a when disconnected */}
-            <div
-              className={`flex items-center gap-2 px-3 py-1 rounded-full border text-xs font-mono font-medium ${
-                connected
-                  ? 'bg-[#00e5a0]/10 border-[#00e5a0]/30 text-[#00e5a0]'
-                  : 'bg-[#ff4d6a]/10 border-[#ff4d6a]/30 text-[#ff4d6a]'
-              }`}
-            >
-              {connected ? (
-                <>
-                  <span className="relative flex h-2 w-2">
-                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#00e5a0] opacity-75" />
-                    <span className="relative inline-flex rounded-full h-2 w-2 bg-[#00e5a0]" />
-                  </span>
-                  <span className="text-[11px] font-semibold uppercase tracking-wide font-sans">
-                    CONNECTED
-                  </span>
-                </>
-              ) : (
-                <>
-                  <span className="inline-block h-2 w-2 rounded-full bg-[#ff4d6a]" />
-                  <span className="text-[11px] font-semibold uppercase tracking-wide font-sans">
-                    DISCONNECTED
-                  </span>
-                </>
-              )}
-            </div>
-          </div>
-        </div>
-      </header>
-
-      {/* Main Dashboard: max-w-7xl, spacious layout with 20px gap */}
-      <main className="flex-1 max-w-7xl w-full mx-auto p-5 md:p-6 space-y-5">
-        {/* Top: stats row — 5 cards in a row */}
-        <StatsRow stats={stats} />
-
-        {/* Below stats: two columns. Left takes 65% width, Right sidebar takes 35% width. Gap 20px */}
-        <div className="flex flex-col lg:flex-row gap-5 items-start">
-          {/* Left column (65% width) */}
-          <div className="w-full lg:w-[65%] space-y-5 min-w-0">
-            {/* Activity chart */}
-            <ActivityChart events={events} />
-
-            {/* Audit log */}
-            <AuditLog
-              events={events}
-              newestEventIds={newestEventIds}
-              onClear={handleClearAuditLog}
-            />
-          </div>
-
-          {/* Right sidebar (35% width) */}
-          <div className="w-full lg:w-[35%] space-y-5 shrink-0">
-            {/* Demo scenarios */}
-            <DemoScenarios apiBase={API_BASE} />
-
-            {/* Human Approvals panel: between Demo Scenarios and Active Agents */}
-            <PendingApprovals
-              approvals={approvals}
-              newestApprovalIds={newestApprovalIds}
-              apiBase={API_BASE}
-              onApprove={handleApprove}
-              onDeny={handleDeny}
-            />
-
-            {/* Active agents */}
-            <ActiveAgents
-              agents={agents}
-              flashRed={agentPanelFlashRed}
-              apiBase={API_BASE}
-              onRefreshAgents={fetchAgents}
-            />
-
-            {/* Active policies */}
-            <ActivePolicies />
-          </div>
-        </div>
-      </main>
-    </div>
-  );
+  function signOut() { setToken(''); setEntry(''); setAgentToken(''); setIssued(''); setSelected(null); setExecutions([]); setPending([]); setConnected(false); setError(''); }
+  const status = (state: string) => <span className={'status ' + state}>{state.replaceAll('_', ' ')}</span>;
+  const rows = (items: Execution[]) => <div className="table-wrap"><table><thead><tr><th>Tool / execution</th><th>Agent</th><th>State</th><th>Reason</th><th>Time</th></tr></thead><tbody>{items.map(e => <tr key={e.id}><td><button className="text-button" onClick={() => setSelected(e)}>{e.tool}</button><small>{e.id.slice(0, 8)}</small></td><td>{e.agent}</td><td>{status(e.state)}</td><td className="mono">{e.reason}</td><td>{new Date(e.created).toLocaleTimeString()}</td></tr>)}</tbody></table></div>;
+  if (!token) return <main className="login"><div className="brand"><span className="logo">W0</span> WorkerZero</div><h1>Control what your<br/>agents can do.</h1><p className="muted">Your local tool gateway. Inspect decisions, approve sensitive actions, and stop runaway calls.</p><form className="card" onSubmit={e => { e.preventDefault(); setToken(entry); setEntry(''); }}><h2>Open your console</h2><label htmlFor="admin-token">Administrator token</label><input id="admin-token" type="password" value={entry} onChange={e => setEntry(e.target.value)} required autoComplete="off"/><button className="primary">Connect to gateway</button><p className="hint">Run <code>npm run setup</code>, then copy <code>adminToken</code> from <code>data/credentials.json</code>. Tokens stay in memory and are cleared when you sign out or reload.</p></form><p className="muted">Self-hosted · Deterministic policies · MIT licensed</p></main>;
+  return <div className="shell"><aside><div className="brand"><span className="logo">W0</span> WorkerZero</div><p className="eyebrow">LOCAL GATEWAY</p><nav aria-label="Main navigation">{pages.map(p => <button key={p} className={page === p ? 'nav active' : 'nav'} aria-current={page === p ? 'page' : undefined} onClick={() => { setPage(p); setSelected(null); }}>{p}{p === 'Approvals' && pending.length > 0 && <span className="count">{pending.length}</span>}</button>)}</nav><div className="aside-bottom"><p className="hint">v1 developer preview</p><button onClick={signOut}>Sign out</button></div></aside><main className="workspace"><header><div><p className="eyebrow">WORKSPACE / {selected ? 'EXECUTION' : page.toUpperCase()}</p><h1>{selected ? selected.tool : page}</h1></div><div className="connection" role="status">{loading ? 'Connecting…' : connected ? '● Connected' : '○ Disconnected'}<button onClick={() => void refresh()}>Refresh</button></div></header>
+    {error && <div className="error" role="alert">{error} <button onClick={() => void refresh()}>Retry</button></div>}
+    {!connected && !loading && <p className="muted">Check that the gateway is running and your administrator token is valid. Previously loaded data may be stale.</p>}
+    {selected ? <><button onClick={() => setSelected(null)}>← Back to {page}</button><section className="card detail"><div className="section-title"><h2>Execution details</h2>{status(selected.state)}</div><dl><dt>Execution</dt><dd>{selected.id}</dd><dt>Agent</dt><dd>{selected.agent}</dd><dt>Decision reason</dt><dd>{selected.reason}</dd><dt>Policy version</dt><dd>{selected.policy}</dd><dt>Created</dt><dd>{new Date(selected.created).toLocaleString()}</dd><dt>Last updated</dt><dd>{new Date(selected.updated).toLocaleString()}</dd></dl><h3>Sanitized arguments</h3><pre>{pretty(selected.arguments)}</pre><h3>Permitted result</h3><pre>{pretty(selected.result)}</pre><button onClick={() => void action(async () => setSelected(await api('/v1/executions/' + selected.id)))}>Refresh execution</button></section></> : <>
+    {page === 'Activity' && <><div className="metrics"><div className="card"><p className="muted">Recorded executions</p><strong>{total}</strong></div><div className="card"><p className="muted">Pending approvals (up to 100)</p><strong>{pending.length}</strong></div><div className="card"><p className="muted">Registered agents</p><strong>{agents.length}</strong></div></div><section className="card"><div className="section-title"><h2>Execution activity</h2><span className="hint">Refreshes every 3 seconds</span></div>{executions.length ? rows(executions) : <div className="empty"><h3>No executions yet</h3><p>Run a protected tool from Setup or start the flagship demo.</p><button onClick={() => setPage('Setup')}>Connect your first agent</button></div>}<div className="pagination"><button disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - 25))}>Previous</button><span>{total ? offset + 1 : 0}–{Math.min(offset + 25, total)} of {total}</span><button disabled={offset + 25 >= total} onClick={() => setOffset(offset + 25)}>Next</button></div></section></>}
+    {page === 'Agents' && <><section className="card"><h2>Create an agent credential</h2><form onSubmit={e => { e.preventDefault(); void action(async () => { const r = await api('/v1/admin/agents', { id: agentName }); setIssued(r.token); setAgentName(''); }); }}><label htmlFor="agent-name">Agent name</label><div className="inline"><input id="agent-name" value={agentName} onChange={e => setAgentName(e.target.value)} required pattern="[A-Za-z][A-Za-z0-9_-]{0,63}" placeholder="support-agent"/><button disabled={busy}>Create agent</button></div></form><p className="hint">Add this name to the permitted agents in your tool configuration before executing tools.</p>{issued && <div role="status"><p>Copy this credential now. Rotating invalidates the previous credential.</p><pre>{issued}</pre><button onClick={() => setIssued('')}>Dismiss credential</button></div>}</section>{agents.map(a => <section className="card" key={a.id}><div className="section-title"><h2>{a.id}</h2>{status(a.locked ? 'blocked' : 'active')}</div><pre>{pretty(a.usage)}</pre><div className="inline"><button disabled={busy} onClick={() => void action(() => api('/v1/admin/agents/' + a.id + '/' + (a.locked ? 'unlock' : 'lock'), {}))}>{a.locked ? 'Resume agent' : 'Pause agent'}</button><button disabled={busy} onClick={() => { if (confirm('Rotate this credential? Existing clients will lose access.')) void action(async () => setIssued((await api('/v1/admin/agents/' + a.id + '/rotate', {})).token)); }}>Rotate credential</button></div><p className="hint">Resuming does not reset quotas or the current rate window.</p></section>)}</>}
+    {page === 'Policies' && <><section className="card"><h2>Test a policy decision</h2><p className="muted">Evaluate against current state without executing or consuming a quota.</p><label htmlFor="policy-sample">Sample request (JSON)</label><textarea id="policy-sample" rows={8} value={sample} onChange={e => setSample(e.target.value)}/><button disabled={busy} onClick={() => void action(async () => setTestResult(pretty(await api('/v1/admin/policies/test', JSON.parse(sample)))))}>Evaluate policy</button>{testResult && <pre role="status">{testResult}</pre>}</section>{policy?.tools.map((t: any) => <section className="card" key={t.name}><div className="section-title"><h2>{t.name}</h2>{status(t.denied ? 'blocked' : t.approval ? 'pending' : 'active')}</div><p>{t.callsPerMinute} calls/minute · {t.quota} lifetime calls per agent</p><p className="muted">Permitted agents: {t.agents.join(', ')}</p><details><summary>View configuration</summary><pre>{pretty(t)}</pre></details></section>)}</>}
+    {page === 'Approvals' && <>{!pending.length && <section className="card empty"><h2>Nothing waiting for approval</h2><p>Requests requiring review will appear here before anything executes.</p></section>}{pending.map(e => <section className="card" key={e.id}><div className="section-title"><h2>{e.tool}</h2>{status(e.state)}</div><p>{e.agent} · expires {new Date(e.expires).toLocaleTimeString()}</p><pre>{pretty(e.arguments)}</pre><p className="hint">Approval applies only to these arguments. Current locks and policy are checked again.</p><div className="inline"><button className="primary" disabled={busy || !connected} onClick={() => void action(() => api('/v1/admin/approvals/' + e.id + '/approve', {}))}>Approve execution</button><button disabled={busy || !connected} onClick={() => void action(() => api('/v1/admin/approvals/' + e.id + '/deny', {}))}>Deny</button><button onClick={() => setSelected(e)}>Details</button></div></section>)}</>}
+    {page === 'Setup' && <><section className="card"><h2>1. Start the protected demo</h2><pre>npm run setup{'\n'}npm run demo</pre><p className="muted">The demo starts the gateway and a local support-ticket service. No model API key is needed.</p></section><section className="card"><h2>2. Run your first protected tool</h2><label htmlFor="demo-token">Demo-agent token</label><input id="demo-token" type="password" value={agentToken} onChange={e => setAgentToken(e.target.value)} autoComplete="off"/><p className="hint">Use agentToken from data/credentials.json. Administrator credentials cannot execute tools.</p><button disabled={busy || !agentToken} onClick={() => void action(async () => setDemoResult(pretty(await api('/v1/executions', { tool: 'read_ticket', arguments: { ticketId: 'T-101' } }, agentToken, { 'Idempotency-Key': crypto.randomUUID() }))))}>Run protected ticket read</button>{demoResult && <pre role="status">{demoResult}</pre>}</section><section className="card"><h2>3. Try the complete scenario</h2><pre>npm run demo:agent</pre><p className="muted">Watch a read succeed, an export get blocked, a report wait for your approval, and repeated calls lock the agent.</p></section></>}
+    {page === 'Settings' && <section className="card"><h2>Gateway configuration</h2><dl><dt>Policy version</dt><dd>{policy?.policyVersion}</dd><dt>Payload and audit retention</dt><dd>{policy?.retentionDays} days</dd><dt>Database</dt><dd>SQLite · single gateway process</dd></dl><p>Edit <code>config/tools.json</code> and restart to apply tool destinations, permissions, limits, and retention. Invalid configurations prevent startup. Existing pending approvals are rejected if the policy changes.</p><p>Credentials for upstream services belong in environment variables, never in tool arguments. Agent credentials are managed in Agents.</p><p className="muted">Idempotency tombstones and usage counters are retained. Audit records are operational evidence, not immutable or compliance-certified logs.</p><button onClick={() => void action(async () => { let after = 0; const events: unknown[] = []; while (true) { const r = await api('/v1/admin/audit?after=' + after); events.push(...r.items); if (r.items.length < 100) break; after = r.next; } const url = URL.createObjectURL(new Blob([pretty(events)], { type: 'application/json' })); const a = document.createElement('a'); a.href = url; a.download = 'workerzero-audit.json'; a.click(); URL.revokeObjectURL(url); })}>Export audit events</button></section>}
+    </>}
+    <footer>WorkerZero · Local execution control · Review unknown outcomes before retrying</footer>
+  </main></div>;
 }
-

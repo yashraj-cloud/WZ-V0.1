@@ -1,0 +1,59 @@
+services:
+  init:
+    build: .
+    command: ["node", "--import", "tsx", "scripts/container.ts", "init"]
+    volumes:
+      - gateway-data:/app/data
+      - agent-secrets:/agent-secrets
+      - upstream-secrets:/upstream-secrets
+    network_mode: none
+  upstream:
+    build: .
+    command: ["node", "--import", "tsx", "scripts/container.ts", "upstream"]
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    volumes:
+      - upstream-secrets:/upstream-secrets:ro
+    networks: [protected]
+  gateway:
+    build: .
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      upstream:
+        condition: service_started
+    environment:
+      WZ_CONFIG: config/docker-tools.json
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - gateway-data:/app/data
+      - upstream-secrets:/upstream-secrets:ro
+    networks: [agents, protected]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+  agent:
+    build: .
+    profiles: [demo]
+    command: ["node", "--import", "tsx", "scripts/container.ts", "agent"]
+    environment:
+      WZ_URL: http://gateway:3000
+    depends_on:
+      gateway:
+        condition: service_healthy
+    volumes:
+      - agent-secrets:/agent-secrets:ro
+    networks: [agents]
+networks:
+  agents:
+    internal: true
+  protected:
+    internal: true
+volumes:
+  gateway-data:
+  agent-secrets:
+  upstream-secrets:

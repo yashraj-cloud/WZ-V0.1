@@ -2,6 +2,14 @@ node_modules/
 build/
 dist/
 coverage/
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+test-results/
+test-results-edge/
+playwright-report/
 .DS_Store
 *.log
 .env*

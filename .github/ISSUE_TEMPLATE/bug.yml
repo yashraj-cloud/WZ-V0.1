@@ -1,0 +1,15 @@
+name: Bug report
+description: Report a reproducible failure
+body:
+  - type: textarea
+    attributes:
+      label: What happened?
+      description: Include expected behavior and reproduction steps. Never include tokens or private data.
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Version and environment
+      placeholder: WorkerZero version, OS, Node version, Docker or native
+    validations:
+      required: true

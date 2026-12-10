@@ -1,0 +1,12 @@
+node_modules
+.git
+data
+dist
+.env
+.env.*
+work
+test-results
+test-results-edge
+playwright-report
+*.db*
+*.sqlite*

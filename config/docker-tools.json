@@ -1,0 +1,72 @@
+{
+  "version": 1,
+  "retentionDays": 30,
+  "tools": [
+    {
+      "name": "read_ticket",
+      "url": "http://upstream:4001/tickets/read",
+      "method": "POST",
+      "agents": [
+        "demo-agent"
+      ],
+      "fields": {
+        "ticketId": {
+          "type": "string",
+          "required": true,
+          "maxLength": 40
+        }
+      },
+      "redact": [],
+      "resultFields": [
+        "ticketId",
+        "subject",
+        "status"
+      ],
+      "callsPerMinute": 5,
+      "quota": 1000,
+      "credentialEnv": "WZ_UPSTREAM_TOKEN"
+    },
+    {
+      "name": "bulk_export",
+      "url": "http://upstream:4001/tickets/export",
+      "method": "POST",
+      "agents": [
+        "demo-agent"
+      ],
+      "fields": {},
+      "redact": [],
+      "resultFields": [],
+      "callsPerMinute": 5,
+      "quota": 10,
+      "denied": true,
+      "credentialEnv": "WZ_UPSTREAM_TOKEN"
+    },
+    {
+      "name": "send_report",
+      "url": "http://upstream:4001/reports",
+      "method": "POST",
+      "agents": [
+        "demo-agent"
+      ],
+      "fields": {
+        "summary": {
+          "type": "string",
+          "required": true
+        },
+        "customerEmail": {
+          "type": "string"
+        }
+      },
+      "redact": [
+        "customerEmail"
+      ],
+      "resultFields": [
+        "accepted"
+      ],
+      "callsPerMinute": 5,
+      "quota": 100,
+      "approval": true,
+      "credentialEnv": "WZ_UPSTREAM_TOKEN"
+    }
+  ]
+}

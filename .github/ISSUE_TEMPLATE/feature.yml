@@ -1,0 +1,9 @@
+name: Feature request
+description: Describe a concrete developer workflow
+body:
+  - type: textarea
+    attributes:
+      label: What workflow is blocked?
+      description: Include your integration, current workaround, and desired outcome.
+    validations:
+      required: true
